@@ -180,6 +180,8 @@ test('책 찾기: 키, 결과 정리, 표지 주소', () => {
   reply(401, '{"success":false,"errorCode":"AUTH_002","data":null}');
   assert.equal(s.call({ action: 'searchBook', token, query: '날개' }).code, 'NOKEY');
   s.box.console.error = () => {};
+  s.run("UrlFetchApp.fetch = function () { throw new Error('권한 없음'); }");
+  assert.match(s.call({ action: 'searchBook', token, query: '날개' }).message, /checkBookSearch/);
   reply(503, '<html>');
   assert.equal(s.call({ action: 'searchBook', token, query: '날개' }).code, 'BAD');
 });

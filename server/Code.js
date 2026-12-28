@@ -43,6 +43,18 @@ function setup() {
   console.log('준비가 끝났습니다. 초대 코드: ' + inviteCode_());
 }
 
+/** 책 찾기가 안 될 때 편집기에서 실행합니다. 빠진 권한을 다시 묻고, 원인을 실행 로그에 적습니다. */
+function checkBookSearch() {
+  if (ScriptApp.requireAllScopes) ScriptApp.requireAllScopes(ScriptApp.AuthMode.FULL);
+  var key = setting_(2);
+  if (!key) return console.log('설정 탭의 B2 칸이 비어 있습니다. 예스24 키를 넣으세요.');
+  if (!/^[\x21-\x7e]+$/.test(key)) return console.log('B2 칸에 키가 아닌 글자(한글, 띄어쓰기 등)가 섞여 있습니다. 키만 다시 붙여넣으세요.');
+  var response = askYes24_('어린 왕자', key);
+  console.log('예스24 응답 코드: ' + response.getResponseCode());
+  console.log('응답 앞부분: ' + response.getContentText().slice(0, 300));
+  console.log('찾은 책: ' + searchBook_({ query: '어린 왕자' }).map(function (b) { return b.title; }).join(' / '));
+}
+
 function doGet() {
   return json_({ ok: true, version: VERSION, message: '독서토론 서버가 켜져 있습니다.' });
 }
@@ -238,9 +250,13 @@ function searchBook_(req) {
   var query = line_(req.query, 100, '찾을 책', true);
   var key = setting_(2);
   if (!key) throw fail_('NOKEY', '아직 책 찾기가 켜지지 않았습니다. 모임장이 시트의 설정 탭에 예스24 키를 넣으면 됩니다. 지금은 직접 입력하세요.');
-  var response = UrlFetchApp.fetch(
-    'https://apis.yes24.com/v1/goods/itemList?category=BOOK&pageSize=10&query=' + encodeURIComponent(query),
-    { headers: { 'X-Api-Key': key }, muteHttpExceptions: true });
+  var response;
+  try {
+    response = askYes24_(query, key);
+  } catch (e) {
+    console.error('예스24 연결 실패: ' + e);
+    throw fail_('BAD', '예스24에 연결하지 못했습니다. 모임장이 Apps Script에서 checkBookSearch를 실행하면 원인을 볼 수 있습니다. 지금은 직접 입력하세요.');
+  }
   var body;
   try { body = JSON.parse(response.getContentText()); } catch (e) { body = {}; }
   if (body.errorCode === 'SEARCH_001') return [];
@@ -261,6 +277,12 @@ function searchBook_(req) {
       link: link_(item.link)
     };
   });
+}
+
+function askYes24_(query, key) {
+  return UrlFetchApp.fetch(
+    'https://apis.yes24.com/v1/goods/itemList?category=BOOK&pageSize=10&query=' + encodeURIComponent(query),
+    { headers: { 'X-Api-Key': key }, muteHttpExceptions: true });
 }
 
 /** HTML이 섞인 글을 보통 글로 바꾸고, 길면 줄입니다. */
