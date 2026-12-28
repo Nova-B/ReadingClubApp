@@ -5,5 +5,5 @@ window.CLUB = {
 
   // Apps Script 웹 앱 주소 (https://script.google.com/macros/s/…/exec)
   // 비워 두면 체험 모드로 열립니다.
-  apiUrl: ''
+  apiUrl: 'https://script.google.com/macros/s/AKfycbwFksJpdKuZljbtfBKFxPVJtRqYphcxnhMkZRMhLVEJqs3yZ8jITFPRBFEx2PqpccaN/exec'
 };
