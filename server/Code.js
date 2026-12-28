@@ -8,12 +8,13 @@
  */
 
 var TABLES = {
-  '멤버': ['닉네임', 'PIN확인값', '가입일'],
-  '책': ['id', '제목', '저자', '모임날짜', '상태', '등록자', '등록일'],
+  '멤버': ['닉네임', 'PIN확인값', '가입일', '캐릭터'],
+  '책': ['id', '제목', '저자', '모임날짜', '상태', '등록자', '등록일', '출판사', '소개', '표지', '링크'],
   '주제': ['id', '책id', '질문', '구절', '위치', '이유', '제안자', '등록일'],
   '생각': ['id', '주제id', '작성자', '내용', '공개', '작성일', '수정일'],
   '공감': ['id', '주제id', '닉네임']
 };
+var VERSION = 2;
 var SETTINGS = '설정';
 var READING = '읽는 중';
 var DONE = '지난 책';
@@ -25,16 +26,16 @@ function setup() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   Object.keys(TABLES).forEach(function (name) {
     var sheet = ss.getSheetByName(name) || ss.insertSheet(name);
-    if (sheet.getLastRow() === 0) {
-      sheet.getRange(1, 1, 1, TABLES[name].length).setValues([TABLES[name]]);
-      sheet.setFrozenRows(1);
-    }
+    // 이미 있는 탭이면 새로 생긴 칸의 이름만 채워집니다.
+    sheet.getRange(1, 1, 1, TABLES[name].length).setValues([TABLES[name]]);
+    sheet.setFrozenRows(1);
   });
   var settings = ss.getSheetByName(SETTINGS) || ss.insertSheet(SETTINGS);
   if (settings.getLastRow() === 0) {
     var code = Utilities.getUuid().replace(/-/g, '').slice(0, 8).toUpperCase();
     settings.getRange(1, 1, 1, 2).setValues([['초대 코드', "'" + code]]);
   }
+  settings.getRange(2, 1, 1, 1).setValues([['예스24 API 키 (책 찾기)']]);
   var props = PropertiesService.getScriptProperties();
   if (!props.getProperty('SECRET')) {
     props.setProperty('SECRET', Utilities.getUuid() + Utilities.getUuid());
@@ -43,7 +44,7 @@ function setup() {
 }
 
 function doGet() {
-  return json_({ ok: true, message: '독서토론 서버가 켜져 있습니다.' });
+  return json_({ ok: true, version: VERSION, message: '독서토론 서버가 켜져 있습니다.' });
 }
 
 function doPost(e) {
@@ -78,12 +79,17 @@ var ACTIONS = {
   saveTopic: saveTopic_,
   deleteTopic: deleteTopic_,
   vote: vote_,
-  saveThought: saveThought_,
-  deleteThought: deleteThought_
+  saveAnswer: saveAnswer_,
+  deleteAnswer: deleteAnswer_,
+  saveAvatar: saveAvatar_
 };
 
 function handle_(req) {
   if (req.action === 'state') return state_(auth_(req.token));
+  if (req.action === 'searchBook') {
+    auth_(req.token);
+    return searchBook_(req);
+  }
 
   var change = Object.prototype.hasOwnProperty.call(ACTIONS, req.action) ? ACTIONS[req.action] : null;
   if (!change && req.action !== 'join') throw fail_('BAD', '알 수 없는 요청입니다. 앱을 새로 고치세요.');
@@ -122,7 +128,7 @@ function join_(req) {
 
   if (!member) {
     if (!req.confirmNew) return { needConfirm: true, name: name };
-    member = { '닉네임': name, 'PIN확인값': sign_('pin|' + name + '|' + pin), '가입일': now_() };
+    member = { '닉네임': name, 'PIN확인값': sign_('pin|' + name + '|' + pin), '가입일': now_(), '캐릭터': avatar_(req.avatar) };
     append_('멤버', member);
   } else {
     name = member['닉네임'];
@@ -176,42 +182,107 @@ function sign_(text) {
 }
 
 function inviteCode_() {
-  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SETTINGS);
-  var code = sheet ? sheet.getRange(1, 2, 1, 1).getDisplayValues()[0][0].trim() : '';
+  var code = setting_(1);
   if (!code) throw fail_('SETUP', '초대 코드가 비어 있습니다. 모임장이 시트의 설정 탭을 확인해야 합니다.');
   return code;
+}
+
+function setting_(row) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SETTINGS);
+  return sheet ? sheet.getRange(row, 2, 1, 1).getDisplayValues()[0][0].trim() : '';
 }
 
 // ---------- 화면에 보낼 내용 ----------
 
 function state_(me) {
   var votes = rows_('공감');
-  var thoughts = rows_('생각');
+  var answers = rows_('생각').sort(function (a, b) { return a['작성일'] < b['작성일'] ? -1 : 1; });
   return {
+    version: VERSION,
     me: me,
-    members: rows_('멤버').map(function (m) { return m['닉네임']; }),
+    members: rows_('멤버').map(function (m) { return { name: m['닉네임'], avatar: m['캐릭터'] }; }),
     books: rows_('책').map(function (b) {
       return {
         id: b['id'], title: b['제목'], author: b['저자'], date: date_(b['모임날짜']),
-        reading: b['상태'] !== DONE, by: b['등록자'], createdAt: b['등록일']
+        reading: b['상태'] !== DONE, by: b['등록자'], createdAt: b['등록일'],
+        publisher: b['출판사'], about: b['소개'], cover: b['표지'], link: b['링크']
       };
     }),
     topics: rows_('주제').map(function (t) {
-      var here = thoughts.filter(function (x) { return x['주제id'] === t['id']; });
-      var mine = here.filter(function (x) { return x['작성자'] === me; })[0];
+      var here = answers.filter(function (x) {
+        return x['주제id'] === t['id'] && (x['작성자'] === me || x['공개'] === SHARED);
+      });
+      var open = here.some(function (x) { return x['작성자'] === me; });
       return {
         id: t['id'], bookId: t['책id'], question: t['질문'], quote: t['구절'], place: t['위치'],
         reason: t['이유'], by: t['제안자'], createdAt: t['등록일'],
         votes: votes.filter(function (v) { return v['주제id'] === t['id']; }).map(function (v) { return v['닉네임']; }),
-        mine: mine ? { text: mine['내용'], shared: mine['공개'] === SHARED, updatedAt: mine['수정일'] } : null,
-        // 내 생각을 쓰기 전에는 다른 사람의 글을 아예 보내지 않습니다.
-        others: here.filter(function (x) { return x['작성자'] !== me && x['공개'] === SHARED; })
-          .map(function (x) {
-            return mine ? { by: x['작성자'], text: x['내용'], updatedAt: x['수정일'] } : { by: x['작성자'] };
-          })
+        open: open,
+        // 내 답변을 쓰기 전에는 다른 사람의 글을 아예 보내지 않습니다.
+        answers: here.map(function (x) {
+          var answer = { id: x['id'], by: x['작성자'], createdAt: x['작성일'], edited: x['작성일'] !== x['수정일'] };
+          if (open) {
+            answer.text = x['내용'];
+            answer.shared = x['공개'] === SHARED;
+          }
+          return answer;
+        })
       };
     })
   };
+}
+
+// ---------- 책 찾기 (예스24 Open API) ----------
+
+function searchBook_(req) {
+  var query = line_(req.query, 100, '찾을 책', true);
+  var key = setting_(2);
+  if (!key) throw fail_('NOKEY', '아직 책 찾기가 켜지지 않았습니다. 모임장이 시트의 설정 탭에 예스24 키를 넣으면 됩니다. 지금은 직접 입력하세요.');
+  var response = UrlFetchApp.fetch(
+    'https://apis.yes24.com/v1/goods/itemList?category=BOOK&pageSize=10&query=' + encodeURIComponent(query),
+    { headers: { 'X-Api-Key': key }, muteHttpExceptions: true });
+  var body;
+  try { body = JSON.parse(response.getContentText()); } catch (e) { body = {}; }
+  if (body.errorCode === 'SEARCH_001') return [];
+  if (/^AUTH/.test(body.errorCode || '')) throw fail_('NOKEY', '예스24 키가 맞지 않습니다. 모임장이 설정 탭의 키를 확인해야 합니다.');
+  if (!body.success || !body.data) {
+    console.error('예스24 응답 ' + response.getResponseCode() + ' ' + (body.errorCode || ''));
+    throw fail_('BAD', '책을 찾지 못했습니다. 잠시 뒤 다시 시도하거나 직접 입력하세요.');
+  }
+  return (body.data.items || []).map(function (item) {
+    var detail = item.contentDetail || {};
+    return {
+      title: plain_(item.title, 100),
+      author: plain_(item.author, 60).replace(/^([^\/]+?)\s*저$/, '$1'),
+      publisher: plain_(item.publisher, 60),
+      year: String(item.publishDate || '').slice(0, 4),
+      about: plain_(detail.bookIntroduction || detail.bookSummary, 1500),
+      cover: cover_(item.cover),
+      link: link_(item.link)
+    };
+  });
+}
+
+/** HTML이 섞인 글을 보통 글로 바꾸고, 길면 줄입니다. */
+function plain_(html, max) {
+  var names = { lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', amp: '&' };
+  var text = String(html || '').replace(/\r\n?/g, '\n').replace(/<(br|\/p|\/div)\b[^>]*>/gi, '\n').replace(/<\/?[a-z][^>]*>/gi, '')
+    .replace(/&(?:#(\d{1,6})|(lt|gt|quot|apos|nbsp|amp));/g, function (all, code, name) {
+      return code ? String.fromCharCode(code) : names[name];
+    })
+    .replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  return text.length > max ? text.slice(0, max - 1).trim() + '…' : text;
+}
+
+/** 예스24 주소만 받습니다. */
+function cover_(url) {
+  var text = String(url || '').replace(/^(http:)?\/\//, 'https://');
+  return /^https:\/\/image\.yes24\.com\/[\w\/.-]{1,200}$/.test(text) ? text : '';
+}
+
+function link_(url) {
+  var text = String(url || '').replace(/^http:/, 'https:');
+  return /^https:\/\/www\.yes24\.com\/product\/goods\/\d+$/i.test(text) ? text : '';
 }
 
 // ---------- 저장과 삭제 ----------
@@ -221,7 +292,11 @@ function saveBook_(me, req) {
     '제목': line_(req.title, 100, '책 제목', true),
     '저자': line_(req.author, 60, '저자', false),
     '모임날짜': /^\d{4}-\d{2}-\d{2}$/.test(req.date || '') ? req.date : '',
-    '상태': req.reading === false ? DONE : READING
+    '상태': req.reading === false ? DONE : READING,
+    '출판사': line_(req.publisher, 60, '출판사', false),
+    '소개': body_(req.about, 3000, '책 소개', false),
+    '표지': cover_(req.cover),
+    '링크': link_(req.link)
   };
   upsert_('책', req.id, fields, { '등록자': me, '등록일': now_() });
 }
@@ -269,18 +344,32 @@ function vote_(me, req) {
   if (!req.on && existing) remove_('공감', existing);
 }
 
-function saveThought_(me, req) {
+function saveAnswer_(me, req) {
   var topic = needTopic_(req.topicId);
-  upsert_('생각', topic['id'] + '|' + me, {
-    '내용': body_(req.text, 5000, '내 생각', true),
+  var existing = find_('생각', req.id);
+  if (existing && existing['작성자'] !== me) throw fail_('BAD', '내가 쓴 답변만 고칠 수 있습니다.');
+  upsert_('생각', req.id, {
+    '내용': body_(req.text, 5000, '답변', true),
     '공개': req.shared ? SHARED : PRIVATE,
     '수정일': now_()
   }, { '주제id': topic['id'], '작성자': me, '작성일': now_() });
 }
 
-function deleteThought_(me, req) {
-  var thought = find_('생각', req.topicId + '|' + me);
-  if (thought) remove_('생각', thought);
+function deleteAnswer_(me, req) {
+  var answer = find_('생각', req.id);
+  if (!answer) return;
+  if (answer['작성자'] !== me) throw fail_('BAD', '내가 쓴 답변만 지울 수 있습니다.');
+  remove_('생각', answer);
+}
+
+function saveAvatar_(me, req) {
+  var member = rows_('멤버').filter(function (m) { return m['닉네임'] === me; })[0];
+  member['캐릭터'] = avatar_(req.avatar);
+  update_('멤버', member);
+}
+
+function avatar_(value) {
+  return /^[a-z]{1,20}$/.test(value || '') ? value : '';
 }
 
 function needTopic_(id) {

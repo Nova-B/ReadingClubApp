@@ -2,7 +2,8 @@
   'use strict';
 
   var CLUB = window.CLUB || {};
-  var DEMO = !CLUB.apiUrl;
+  var DEMO = !CLUB.apiUrl || /[?&]demo\b/.test(location.search);
+  var Characters = window.Characters;
   var PREFIX = DEMO ? 'rc:demo:' : 'rc:';
   var app = document.getElementById('app');
   var toastBox = document.getElementById('toast');
@@ -20,12 +21,21 @@
   }
 
   var token = load('token');
-  var confirmed = token ? load('state') : null; // 서버가 마지막으로 확인해 준 내용
+  var confirmed = token ? load('state2') : null; // 서버가 마지막으로 확인해 준 내용
   var state = confirmed;                        // 화면에 보이는 내용
   var pending = 0;
   var busy = null;        // 저장 중인 버튼 이름
   var joinDraft = null;   // 처음 온 사람 확인 단계
   var justOpened = null;  // 방금 펼쳐진 주제
+  var editing = null;     // 고치는 중인 내 답변 id
+  var picked = null;      // 눌러서 메뉴가 열린 내 답변 id
+  var search = {};        // 책 찾기
+  var sortBy = load('sort') || 'time';
+  var lastHtml = '';
+  var lastPath = null;
+
+  // 보낸 말은 서버 답을 기다리지 않고 바로 보여 주고, 실패하면 다시 보낼 수 있게 남겨 둡니다.
+  var outbox = (load('outbox') || []).map(function (item) { item.failed = true; return item; });
   var loadError = '';
 
   // ---------- 서버 ----------
@@ -63,15 +73,55 @@
       if (request.token !== token) return;
       confirmed = data;
       loadError = '';
-      keep('state', data);
-      if (!pending) state = data;
+      keep('state2', data);
+      if (!pending) settle(data);
     }, function (err) {
       pending--;
       if (request.token !== token) throw err;
-      if (!pending) state = confirmed;
+      if (!pending) settle(confirmed);
       if (err.code === 'AUTH') signOut(false);
       throw err;
     });
+  }
+
+  /** 서버가 확인한 내용을 화면에 반영하고, 이미 도착한 말은 보낼 목록에서 뺍니다. */
+  function settle(data) {
+    state = data;
+    if (!data) return;
+    saveOutbox(outbox.filter(function (item) {
+      return !data.topics.some(function (t) {
+        return t.id === item.id || t.answers.some(function (a) { return a.id === item.id; });
+      });
+    }));
+  }
+
+  function saveOutbox(items) {
+    outbox = items;
+    keep('outbox', items.length ? items : null);
+  }
+
+  function post(item) {
+    item.failed = false;
+    saveOutbox(outbox.filter(function (x) { return x.id !== item.id; }).concat(item));
+    render(true);
+    toEnd();
+    var topic = item.topicId && byId(state.topics, item.topicId);
+    var first = topic && !topic.open;
+    sync(item.topicId ? 'saveAnswer' : 'saveTopic', item).then(function () {
+      if (first) justOpened = item.topicId;
+      render(true);
+      if (!first) toEnd();
+    }, function (err) {
+      item.failed = true;
+      saveOutbox(outbox);
+      toast(err.message);
+      render(true);
+    });
+  }
+
+  function toEnd() {
+    var log = app.querySelector('.log');
+    if (log) log.scrollTop = log.scrollHeight;
   }
 
   function refresh() {
@@ -85,8 +135,10 @@
 
   function signOut(clearAll) {
     token = null; state = null; confirmed = null;
-    keep('token', null); keep('state', null);
+    keep('token', null); keep('state', null); keep('state2', null);
+
     if (clearAll) {
+      saveOutbox([]);
       Object.keys(localStorage).forEach(function (key) {
         if (key.indexOf(PREFIX + 'draft:') === 0) localStorage.removeItem(key);
       });
@@ -109,11 +161,12 @@
   }
 
   function byId(list, id) { return list.filter(function (x) { return x.id === id; })[0]; }
-  function topicsOf(bookId) {
+  function topicsOf(bookId, byVotes) {
     return state.topics.filter(function (t) { return t.bookId === bookId; }).sort(function (a, b) {
-      return b.votes.length - a.votes.length || (a.createdAt < b.createdAt ? -1 : 1);
+      return (byVotes ? b.votes.length - a.votes.length : 0) || (a.createdAt < b.createdAt ? -1 : 1);
     });
   }
+  function mineIn(t) { return t.answers.filter(function (a) { return a.by === state.me && a.text != null; }); }
   function readingBooks() {
     return state.books.filter(function (b) { return b.reading; }).sort(function (a, b) {
       return (a.date || '9999') < (b.date || '9999') ? -1 : 1;
@@ -139,17 +192,46 @@
     for (var i = 0; i < book.title.length; i++) sum += book.title.charCodeAt(i);
     return sum % 5;
   }
-  function peopleWrote(topic) { return topic.others.length + (topic.mine && topic.mine.shared ? 1 : 0); }
+  function clock(iso) {
+    var d = new Date(iso);
+    if (isNaN(d)) return '';
+    return (d.getHours() < 12 ? '오전 ' : '오후 ') + (d.getHours() % 12 || 12) + ':' + ('0' + d.getMinutes()).slice(-2);
+  }
+  function dayOf(iso) {
+    var d = new Date(iso);
+    return isNaN(d) ? '' : d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
+  }
+  function face(name) {
+    var member = state.members.filter(function (m) { return m.name === name; })[0];
+    return html`<span class="face">${new Raw(Characters.svg(Characters.get(member && member.avatar, name)))}</span>`;
+  }
+  function picker(chosen) {
+    return html`<div class="faces">${Characters.list.map(function (c) {
+      return html`<label><input type="radio" name="avatar" value="${c.id}" ${c.id === chosen ? 'checked' : ''}><span class="face">${new Raw(Characters.svg(c))}</span><span>${c.name}</span></label>`;
+    })}</div>`;
+  }
+  /** 홈 화면에 추가할 때 고른 캐릭터가 아이콘이 되게 합니다. */
+  function useIcon(id) {
+    var c = id && Characters.get(id);
+    if (!c || c.id !== id) return;
+    document.querySelector('link[rel=manifest]').setAttribute('href', 'manifests/' + id + '.webmanifest');
+    document.querySelector('link[rel=apple-touch-icon]').setAttribute('href', 'icons/c/' + id + '-180.png');
+    document.querySelector('link[rel=icon]').setAttribute('href', 'icons/c/' + id + '-192.png');
+  }
+  function myAvatar() {
+    var me = state && state.members.filter(function (m) { return m.name === state.me; })[0];
+    return me ? Characters.get(me.avatar, me.name).id : load('avatar');
+  }
 
-  function frame(tab, body) {
+  function frame(tab, body, chat) {
     var link = function (name, href, label) {
       return html`<a href="${href}" ${tab === name ? html`aria-current="page"` : ''}>${label}</a>`;
     };
     return html`
       ${DEMO ? html`<p class="notice">체험 모드입니다. 쓴 글은 이 기기에만 남습니다.</p>` : ''}
       ${loadError ? html`<p class="notice" role="alert">${loadError} <button data-do="refresh">다시 불러오기</button></p>` : ''}
-      <main>${body}</main>
-      <nav aria-label="주 메뉴">${link('book', '#/', '이번 책')}${link('shelf', '#/shelf', '책장')}${link('mine', '#/mine', '내 기록')}</nav>`;
+      <main class="${chat || ''}">${body}</main>
+      ${tab ? html`<nav aria-label="주 메뉴">${link('book', '#/', '이번 책')}${link('shelf', '#/shelf', '책장')}${link('mine', '#/mine', '내 기록')}</nav>` : ''}`;
   }
 
   function back(href, label) { return html`<a class="back" href="${href}">${label}</a>`; }
@@ -157,7 +239,8 @@
   // ---------- 화면 ----------
 
   function joinView(code) {
-    var d = joinDraft || { code: code || (DEMO ? 'DEMO' : ''), name: '', pin: '' };
+    var d = joinDraft || { code: code || (DEMO ? 'DEMO' : ''), name: '', pin: '', avatar: load('avatar') || Characters.list[Math.floor(Math.random() * Characters.list.length)].id };
+    if (!joinDraft) joinDraft = d;
     var standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
     if (joinDraft && joinDraft.confirm) {
       return html`<main class="join"><h1>${d.name}님, 처음 오셨네요</h1>
@@ -173,86 +256,127 @@
         <label>초대 코드<input name="code" value="${d.code}" autocomplete="off" autocapitalize="characters" required></label>
         <label>닉네임<input name="name" value="${d.name}" maxlength="12" autocomplete="nickname" required></label>
         <label>PIN 숫자 4자리<input name="pin" value="${d.pin}" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" title="숫자 4자리" required></label>
-        <p class="hint">휴대폰을 바꿨을 때 같은 닉네임과 PIN으로 이어서 씁니다. 은행이나 잠금 화면에 쓰는 번호는 피하세요.</p>
+        <fieldset class="pick"><legend>내 캐릭터</legend>${picker(d.avatar)}</fieldset>
+        <p class="hint">대화에 보이는 얼굴이고, 홈 화면에 추가하면 앱 아이콘이 됩니다. 나중에 바꿀 수 있습니다.</p>
+        <p class="hint">휴대폰을 바꿨을 때 같은 닉네임과 PIN으로 이어서 씁니다. PIN은 은행이나 잠금 화면에 쓰는 번호는 피하세요.</p>
         <button class="primary" ${busy ? 'disabled' : ''}>${busy ? '확인하는 중' : '참여하기'}</button>
       </form>
       ${!DEMO && !standalone ? html`<p class="hint">홈 화면에 먼저 추가한 뒤 거기서 참여하세요. 아이폰은 브라우저와 홈 화면 앱의 참여 정보가 따로 저장됩니다.</p>` : ''}
     </main>`;
   }
 
-  function bookView(book, isHome) {
-    var topics = topicsOf(book.id);
-    var others = isHome ? readingBooks().filter(function (b) { return b.id !== book.id; }) : [];
-    return frame(isHome ? 'book' : 'shelf', html`
-      <header class="cover tone${hue(book)}">
-        ${isHome ? '' : back('#/shelf', '책장')}
-        <h1>${book.title}</h1>
-        ${book.author ? html`<p>${book.author}</p>` : ''}
-        <div class="when">
-          <span>${book.reading ? (book.date ? dayText(book.date) + ' 모임' : '모임 날짜 미정') : '지난 책' + (book.date ? ', ' + dayText(book.date) : '')}</span>
-          ${book.reading && countdown(book.date) ? html`<strong>${countdown(book.date)}</strong>` : ''}
-          <a href="#/book/${book.id}/edit">책 정보 고치기</a>
+  /** 같은 사람이 이어서 쓴 말은 얼굴과 이름을 한 번만 보여 줍니다. */
+  function message(item, before, body, extra) {
+    var mine = item.by === state.me;
+    var day = dayOf(item.createdAt);
+    var newDay = !before || dayOf(before.createdAt) !== day;
+    var joined = !newDay && before.by === item.by;
+    return html`${newDay && day && !(extra && extra.noDay) ? html`<p class="day">${dayText(day)}</p>` : ''}
+      <div class="msg ${mine ? 'me' : ''} ${joined ? 'joined' : ''} ${extra && extra.fold ? 'unfold' : ''}">
+        ${mine ? '' : joined ? html`<span class="face"></span>` : face(item.by)}
+        <div class="said">${mine || joined ? '' : html`<b class="who">${item.by}</b>`}
+          <div class="line">${body}<small class="at">${item.out ? (item.out.failed ? '' : '보내는 중') : html`${item.edited ? '고침 ' : ''}${clock(item.createdAt)}`}</small></div>
+          ${item.out && item.out.failed ? html`<div class="retry">보내지 못했습니다 <button data-do="resend" data-id="${item.id}">다시 보내기</button><button data-do="unsend" data-id="${item.id}">지우기</button></div>` : ''}
         </div>
-      </header>
-      ${others.length ? html`<p class="also">함께 읽는 책 ${others.map(function (b) { return html`<a href="#/book/${b.id}">${b.title}</a>`; })}</p>` : ''}
-      ${topics.length ? html`<ol class="topics">${topics.map(topicRow)}</ol>`
-        : html`<div class="empty"><h2>아직 건의된 주제가 없습니다</h2><p>읽다가 멈춘 문장이나 남들에게 묻고 싶은 것부터 적어 보세요.</p></div>`}
-      <div class="dock"><a class="button primary" href="#/book/${book.id}/new">주제 건의하기</a></div>`);
+      </div>`;
   }
 
-  function topicRow(t) {
-    var count = peopleWrote(t);
-    return html`<li>
-      <a href="#/topic/${t.id}"><span class="question ${t.mine ? 'marked' : ''}"><span>${t.question}</span></span></a>
-      <div class="meta"><span>${t.by} 제안</span><span>${count ? count + '명이 생각을 남김' : '첫 생각을 기다리는 중'}</span>${t.mine ? html`<span>나도 씀</span>` : ''}</div>
-      ${voteButton(t)}
-    </li>`;
+  function topicBubble(t, before, byVotes) {
+    var names = t.answers.map(function (a) { return a.by; }).filter(function (n, i, all) { return all.indexOf(n) === i; });
+    var inside = html`${t.quote ? html`<span class="quote">${t.quote}</span>` : ''}
+      <span class="question">${t.question}</span>`;
+    if (t.out) return message(t, before, html`<div class="bubble topic">${inside}</div>`);
+    return message(t, before, html`<div class="bubble topic"><a href="#/topic/${t.id}">${inside}
+        <span class="replies">${names.length ? html`<span class="stack">${names.slice(0, 5).map(face)}</span>${names.length}명이 답함` : '첫 답변 남기기'}</span></a>
+        ${voteButton(t)}</div>`, { noDay: byVotes });
   }
 
   function voteButton(t) {
     var on = t.votes.indexOf(state.me) >= 0;
-    return html`<button class="vote" data-do="vote" data-id="${t.id}" aria-pressed="${on ? 'true' : 'false'}" aria-label="이 주제로 얘기하고 싶어요, ${t.votes.length}명"><b>${t.votes.length}</b><span>얘기하고 <br>싶어요</span></button>`;
+    return html`<button class="vote" data-do="vote" data-id="${t.id}" aria-pressed="${on ? 'true' : 'false'}">얘기하고 싶어요 <b>${t.votes.length}</b></button>`;
+  }
+
+  function cover(book) {
+    return book.cover ? html`<img class="cover" src="${book.cover}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+      : html`<span class="cover tone${hue(book)}"></span>`;
+  }
+
+  function bookView(book, isHome) {
+    var byVotes = sortBy === 'votes';
+    var topics = topicsOf(book.id, byVotes).concat(outbox.filter(function (x) { return !x.topicId && x.bookId === book.id; })
+      .map(function (x) { return Object.assign({ by: state.me, votes: [], answers: [], out: x }, x); }));
+    var others = isHome ? readingBooks().filter(function (b) { return b.id !== book.id; }) : [];
+    var draft = load('draft:new:' + book.id) || {};
+    var when = book.reading ? [book.date ? dayText(book.date) : '모임 날짜 미정', countdown(book.date)].filter(Boolean).join(', ') : '지난 책';
+    return frame(isHome ? 'book' : 'shelf', html`
+      <header class="bar">${isHome ? '' : html`<a class="back" href="#/shelf" aria-label="책장으로"></a>`}
+        <a class="title" href="#/book/${book.id}/info">${cover(book)}<span><h1>${book.title}</h1><small>${when}</small></span></a>
+        ${topics.length > 1 ? html`<button data-do="sort">${byVotes ? '공감순' : '시간순'}</button>` : ''}</header>
+      <div class="log">
+        ${others.length ? html`<p class="also">함께 읽는 책 ${others.map(function (b) { return html`<a href="#/book/${b.id}">${b.title}</a>`; })}</p>` : ''}
+        ${topics.length ? topics.map(function (t, i) { return topicBubble(t, topics[i - 1], byVotes); })
+          : html`<div class="empty"><h2>아직 이야깃거리가 없습니다</h2><p>읽다가 멈춘 문장이나 묻고 싶은 것을 아래에 남겨 보세요.</p></div>`}
+      </div>
+      <form class="composer" data-form="say" data-draft="draft:new:${book.id}" data-book="${book.id}">
+        <a class="plus" href="#/book/${book.id}/new" aria-label="책 속 구절과 함께 남기기">구절</a>
+        <textarea name="question" rows="1" maxlength="300" aria-label="토론 주제" placeholder="같이 얘기하고 싶은 주제">${draft.question}</textarea>
+        <button class="send" aria-label="보내기"></button>
+      </form>`, 'chat');
   }
 
   function topicView(t) {
     var book = byId(state.books, t.bookId);
-    var draft = load('draft:thought:' + t.id);
-    var text = draft ? draft.text : t.mine ? t.mine.text : '';
-    var shared = draft ? draft.shared : t.mine ? t.mine.shared : true;
-    var saving = busy === 'thought';
-    var names = t.others.map(function (o) { return o.by; });
-    return frame('book', html`
-      <article class="topic">
-        ${back(book.reading && readingBooks()[0] === book ? '#/' : '#/book/' + book.id, book.title)}
-        ${t.quote ? html`<blockquote><p>${t.quote}</p>${t.place ? html`<footer>${t.place}</footer>` : ''}</blockquote>` : ''}
-        <h1>${t.question}</h1>
-        ${t.reason ? html`<p class="reason">${t.reason}</p>` : ''}
-        <div class="meta"><span>${t.by} 제안</span>${t.by === state.me ? html`<a href="#/topic/${t.id}/edit">주제 고치기</a>` : ''}</div>
-        ${voteButton(t)}
+    var answers = t.answers.concat(outbox.filter(function (x) { return x.topicId === t.id; }).map(function (x) {
+      return { id: x.id, by: state.me, text: x.text, shared: x.shared, createdAt: x.createdAt, out: x };
+    }));
+    var folded = t.answers.filter(function (a) { return a.text == null; }).length;
+    var old = editing && t.answers.filter(function (a) { return a.id === editing; })[0];
+    var draft = old ? load('draft:edit:' + old.id) || old : load('draft:answer:' + t.id) || { shared: true };
+    var opening = justOpened === t.id;
+    return frame('', html`
+      <header class="bar"><a class="back" href="${book.reading && readingBooks()[0] === book ? '#/' : '#/book/' + book.id}" aria-label="${book.title} 대화로"></a>
+        <span class="title"><span><b>${book.title}</b><small>${t.by}의 주제</small></span></span>
+        ${t.by === state.me ? html`<a class="edit" href="#/topic/${t.id}/edit">고치기</a>` : ''}</header>
+      <div class="log">
+        <article class="pinned">
+          ${t.quote ? html`<blockquote><p>${t.quote}</p>${t.place ? html`<footer>${t.place}</footer>` : ''}</blockquote>` : ''}
+          <h1>${t.question}</h1>
+          ${t.reason ? html`<p class="reason">${t.reason}</p>` : ''}
+          ${voteButton(t)}
+        </article>
+        ${folded ? html`<p class="day">내 답변을 남기면 접힌 답변 ${folded}개가 펼쳐집니다</p>` : ''}
+        ${answers.map(function (a, i) {
+          var mine = a.by === state.me;
+          var body = a.text == null ? html`<div class="bubble folded"><span class="sr">접힌 답변</span></div>`
+            : mine && !a.out ? html`<button class="bubble" data-do="pick" data-id="${a.id}" aria-expanded="${picked === a.id ? 'true' : 'false'}">${a.shared ? '' : html`<small class="lock">나만 보기</small>`}${a.text}</button>`
+            : html`<div class="bubble">${a.shared === false ? html`<small class="lock">나만 보기</small>` : ''}${a.text}</div>`;
+          return html`${message(a, answers[i - 1], body, { fold: opening && !mine })}
+            ${mine && picked === a.id ? html`<div class="menu"><button data-do="edit" data-id="${a.id}">고치기</button><button data-do="deleteAnswer" data-id="${a.id}" data-sure>지우기</button></div>` : ''}`;
+        })}
+        ${answers.length ? '' : html`<div class="empty"><p>아직 답변이 없습니다. 결론이 없어도 되니 떠오른 대로 남겨 보세요.</p></div>`}
+      </div>
+      <form class="composer" data-form="answer" data-id="${t.id}" data-draft="${old ? 'draft:edit:' + old.id : 'draft:answer:' + t.id}">
+        <div class="options">
+          <label><input type="checkbox" name="private" value="1" ${draft.shared === false ? 'checked' : ''}><span>나만 보기</span></label>
+          <small data-private ${draft.shared === false ? '' : 'hidden'}>구글 시트 주인은 시트에서 볼 수 있습니다</small>
+          ${old ? html`<button type="button" data-do="cancelEdit">고치기 취소</button>` : ''}
+        </div>
+        <textarea name="text" rows="1" maxlength="5000" aria-label="내 답변" placeholder="${old ? '답변 고치기' : '내 생각'}">${draft.text}</textarea>
+        <button class="send" aria-label="${old ? '고친 답변 저장하기' : '보내기'}" ${busy ? 'disabled' : ''}></button>
+      </form>`, 'chat');
+  }
 
-        <form class="mine" data-form="thought" data-id="${t.id}">
-          <label for="thought">내 생각</label>
-          <textarea id="thought" name="text" rows="6" maxlength="5000" ${saving ? 'readonly' : ''} placeholder="결론이 없어도 됩니다. 떠오른 대로 적어 보세요.">${text}</textarea>
-          <fieldset ${saving ? 'disabled' : ''}><legend class="sr">누가 볼 수 있나요</legend>
-            <label><input type="radio" name="shared" value="1" ${shared ? 'checked' : ''}><span>모임에 공유</span></label>
-            <label><input type="radio" name="shared" value="" ${shared ? '' : 'checked'}><span>나만 보기</span></label>
-          </fieldset>
-          <p class="hint" data-private ${shared ? 'hidden' : ''}>앱에서는 나에게만 보입니다. 다만 구글 시트 주인은 시트를 열면 볼 수 있습니다.</p>
-          <div class="actions">
-            <button class="primary" ${saving ? 'disabled' : ''}>${saving ? '저장하는 중' : '저장하기'}</button>
-            ${t.mine ? html`<button type="button" data-do="deleteThought" data-id="${t.id}" data-sure>내 생각 지우기</button>` : ''}
-          </div>
-          <p class="hint" data-unsaved ${draft ? '' : 'hidden'}>아직 저장하지 않은 글입니다. 이 휴대폰에는 남아 있습니다.</p>
-        </form>
-
-        <section class="others ${t.mine ? 'open' : ''} ${justOpened === t.id ? 'unfold' : ''}">
-          <h2>${names.length ? '다른 사람의 생각' : '아직 다른 사람의 생각이 없습니다'}</h2>
-          ${names.length && !t.mine ? html`<p>내 생각을 저장하면 접힌 종이 ${names.length}장이 펼쳐집니다.</p>` : ''}
-          ${t.others.map(function (o, i) {
-            return html`<div class="sheet" style="--i:${i}"><h3>${o.by}</h3>${o.text != null ? html`<div class="fold"><p>${o.text}</p></div>` : html`<span class="sr">접혀 있음</span>`}</div>`;
-          })}
-        </section>
-      </article>`);
+  function infoView(b) {
+    return frame('shelf', html`<section class="page info">
+      ${back(b.reading && readingBooks()[0] === b ? '#/' : '#/book/' + b.id, '대화로 돌아가기')}
+      ${b.cover ? cover(b) : ''}
+      <h1>${b.title}</h1>
+      <p>${[b.author, b.publisher].filter(Boolean).join(', ')}</p>
+      <p class="hint">${b.date ? dayText(b.date) + ' 모임' : '모임 날짜 미정'}</p>
+      ${b.about ? html`<h2>책 소개</h2><p class="about">${b.about}</p>` : ''}
+      ${b.link ? html`<p class="hint">도서 정보 출처: <a href="${b.link}" target="_blank" rel="noopener">예스24에서 이 책 보기</a></p>` : ''}
+      <div class="actions"><a class="button" href="#/book/${b.id}/edit">책 정보 고치기</a></div>
+    </section>`);
   }
 
   function topicForm(book, t) {
@@ -278,9 +402,16 @@
     return frame('shelf', html`<section class="page">
       ${back(b ? '#/book/' + b.id : '#/shelf', b ? b.title : '책장')}
       <h1>${b ? '책 정보 고치기' : '책 추가하기'}</h1>
+      <form class="find" data-form="search" role="search"><label>책 찾기<input type="search" name="query" value="${search.query}" maxlength="100" enterkeyhint="search" placeholder="제목이나 저자"></label><button ${search.busy ? 'disabled' : ''}>${search.busy ? '찾는 중' : '찾기'}</button></form>
+      ${search.error ? html`<p class="hint" role="status">${search.error}</p>` : ''}
+      ${search.items ? html`<ul class="found">${search.items.map(function (x, i) {
+        return html`<li><button data-do="choose" data-id="${i}">${cover(x)}<span><b>${x.title}</b><small>${[x.author, x.publisher, x.year].filter(Boolean).join(', ')}</small></span></button></li>`;
+      })}</ul><p class="hint">도서 정보 출처: 예스24</p>` : ''}
       <form data-form="book" data-draft="${key}" data-id="${b ? b.id : ''}">
         <label>제목<input name="title" value="${d.title}" maxlength="100" required></label>
         <label>저자 <small>없어도 됩니다</small><input name="author" value="${d.author}" maxlength="60"></label>
+        <label>책 소개 <small>없어도 됩니다</small><textarea name="about" rows="4" maxlength="3000">${d.about}</textarea></label>
+        ${['publisher', 'cover', 'link'].map(function (name) { return html`<input type="hidden" name="${name}" value="${d[name]}">`; })}
         <label>모임 날짜 <small>정해지면 적어도 됩니다</small><input type="date" name="date" value="${d.date}"></label>
         <fieldset><legend class="sr">상태</legend>
           <label><input type="radio" name="reading" value="1" ${reading ? 'checked' : ''}><span>읽는 중</span></label>
@@ -297,7 +428,7 @@
       .sort(function (a, b) { return (a.date || a.createdAt) < (b.date || b.createdAt) ? 1 : -1; });
     var row = function (books) {
       return html`<ul class="shelf">${books.map(function (b) {
-        return html`<li><a class="spine tone${hue(b)}" href="#/book/${b.id}"><span>${b.title}</span></a></li>`;
+        return html`<li>${b.cover ? html`<a class="spine front" href="#/book/${b.id}"><img src="${b.cover}" alt="${b.title}" loading="lazy" referrerpolicy="no-referrer"></a>` : html`<a class="spine tone${hue(b)}" href="#/book/${b.id}"><span>${b.title}</span></a>`}</li>`;
       })}</ul>`;
     };
     return frame('shelf', html`<section class="page">
@@ -313,19 +444,28 @@
 
   function mineView() {
     var groups = state.books.map(function (b) {
-      return { book: b, topics: topicsOf(b.id).filter(function (t) { return t.mine; }) };
+      return { book: b, topics: topicsOf(b.id).filter(function (t) { return mineIn(t).length; }) };
     }).filter(function (g) { return g.topics.length; }).reverse();
     return frame('mine', html`<section class="page">
-      <h1>${state.me}의 기록</h1>
+      <div class="profile">${face(state.me)}<div><h1>${state.me}의 기록</h1><a href="#/face">캐릭터 바꾸기</a></div></div>
       ${groups.length ? html`<div class="actions"><button data-do="copyMine">마크다운으로 모두 복사</button></div>`
-        : html`<p>아직 남긴 생각이 없습니다. 이번 책의 주제를 열어 한 줄부터 적어 보세요.</p>`}
+        : html`<p>아직 남긴 생각이 없습니다. 이번 책의 주제를 열어 한 줄부터 남겨 보세요.</p>`}
       ${groups.map(function (g) {
         return html`<h2>${g.book.title}</h2>${g.topics.map(function (t) {
-          return html`<a class="record" href="#/topic/${t.id}"><h3>${t.question}</h3><p>${t.mine.text}</p>${t.mine.shared ? '' : html`<small>나만 보기</small>`}</a>`;
+          return html`<a class="record" href="#/topic/${t.id}"><h3>${t.question}</h3>${mineIn(t).map(function (a) { return html`<p>${a.text}</p>${a.shared ? '' : html`<small>나만 보기</small>`}`; })}</a>`;
         })}`;
       })}
-      <div class="account"><p>함께하는 사람: ${state.members.join(', ')}</p>
+      <div class="account"><p>함께하는 사람: ${state.members.map(function (m) { return m.name; }).join(', ')}</p>
       <button data-do="signOut" data-sure>이 휴대폰에서 나가기</button></div>
+    </section>`);
+  }
+
+  function faceView() {
+    return frame('mine', html`<section class="page">${back('#/mine', '내 기록')}<h1>내 캐릭터</h1>
+      <form data-form="face"><fieldset class="pick"><legend class="sr">캐릭터</legend>${picker(myAvatar())}</fieldset>
+      <div class="actions"><button class="primary" ${busy ? 'disabled' : ''}>${busy ? '바꾸는 중' : '이 캐릭터로 바꾸기'}</button></div></form>
+      <h2>홈 화면 아이콘도 바꾸려면</h2>
+      <p>아이콘은 홈 화면에 추가하는 순간 정해집니다. 캐릭터를 바꾼 뒤 이 주소를 브라우저에서 열어 참여하고, 홈 화면에 새로 추가하세요. 전에 만든 아이콘은 지워도 글은 그대로 남습니다.</p>
     </section>`);
   }
 
@@ -339,13 +479,17 @@
     if (!state) {
       return html`<main class="join"><p role="status">${loadError || '책장을 여는 중입니다.'}</p>${loadError ? html`<button data-do="refresh">다시 불러오기</button>` : ''}</main>`;
     }
+    if (!(state.version >= 2)) {
+      return html`<main class="join"><h1>서버를 새 버전으로 바꿔 주세요</h1><p>모임장이 Apps Script에 새 코드를 붙여넣고 새 버전으로 배포하면 열립니다. 전에 쓴 글은 그대로 있습니다.</p><div class="actions"><button data-do="refresh">다시 불러오기</button></div></main>`;
+    }
+    if (path[0] === 'face') return faceView();
     if (path[0] === 'shelf') return shelfView();
     if (path[0] === 'mine') return mineView();
     if (path[0] === 'book') {
       if (path[1] === 'new') return bookForm(null);
       var book = byId(state.books, path[1]);
       if (!book) return missing();
-      return path[2] === 'edit' ? bookForm(book) : path[2] === 'new' ? topicForm(book, null) : bookView(book, false);
+      return path[2] === 'edit' ? bookForm(book) : path[2] === 'info' ? infoView(book) : path[2] === 'new' ? topicForm(book, null) : bookView(book, false);
     }
     if (path[0] === 'topic') {
       var topic = byId(state.topics, path[1]);
@@ -357,25 +501,49 @@
     return frame('book', html`<div class="empty first"><h1>지금 읽는 책이 없습니다</h1><p>다음에 함께 읽을 책을 정했다면 추가하세요.</p><a class="button primary" href="#/book/new">책 추가하기</a></div>`);
   }
 
-  /** gentle: 글을 쓰는 중이면 화면을 다시 그리지 않습니다. (한글 조합이 끊기지 않도록) */
+  /**
+   * gentle: 저절로 새로 고칠 때 씁니다. 바뀐 것이 없으면 그대로 두고,
+   * 글을 쓰는 중이면 대화만 바꾸고 입력칸은 건드리지 않습니다. (한글 조합이 끊기지 않도록)
+   */
   function render(gentle) {
+    var next = view().text;
+    var log = app.querySelector('.log');
+    var atEnd = log && log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    var top = log ? log.scrollTop : 0;
+    var samePath = log && lastPath === location.hash;
     var active = document.activeElement;
-    if (gentle && active && /^(INPUT|TEXTAREA)$/.test(active.tagName)) return;
-    app.innerHTML = view().text;
-    Array.prototype.forEach.call(app.querySelectorAll('textarea'), grow);
+    if (gentle && next === lastHtml) return;
+    if (gentle && active && app.contains(active) && /^(INPUT|TEXTAREA)$/.test(active.tagName)) {
+      var box = document.createElement('template');
+      box.innerHTML = next;
+      var fresh = box.content.querySelector('.log');
+      if (!log || !fresh) return;
+      log.innerHTML = fresh.innerHTML;
+      lastHtml = '';
+    } else {
+      app.innerHTML = next;
+      lastHtml = next;
+      document.body.classList.toggle('chatting', !!app.querySelector('.chat'));
+      Array.prototype.forEach.call(app.querySelectorAll('textarea'), grow);
+      log = app.querySelector('.log');
+    }
+    useIcon(token ? myAvatar() : joinDraft && joinDraft.avatar);
     var heading = app.querySelector('h1');
     document.title = (heading ? heading.textContent + ' | ' : '') + (CLUB.name || '독서토론');
-    var opened = justOpened && app.querySelector('.unfold');
-    if (opened) {
-      if (document.activeElement) document.activeElement.blur();
-      opened.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    if (log) {
+      var room = !app.querySelector('.pinned') && sortBy === 'time';
+      if (samePath) log.scrollTop = atEnd && !justOpened ? log.scrollHeight : top;
+      else log.scrollTop = room ? log.scrollHeight : 0;
+      var opened = app.querySelector('.unfold');
+      if (opened) opened.scrollIntoView({ block: 'center' });
     }
+    lastPath = location.hash;
     justOpened = null;
   }
 
   function grow(area) {
     area.style.height = 'auto';
-    area.style.height = area.scrollHeight + 2 + 'px';
+    area.style.height = area.scrollHeight + area.offsetHeight - area.clientHeight + 1 + 'px';
   }
 
   function toast(message) {
@@ -414,7 +582,7 @@
     if (busy) return;
     busy = 'join';
     render();
-    send({ action: 'join', code: joinDraft.code, name: joinDraft.name, pin: joinDraft.pin, confirmNew: confirmNew })
+    send({ action: 'join', code: joinDraft.code, name: joinDraft.name, pin: joinDraft.pin, avatar: joinDraft.avatar, confirmNew: confirmNew })
       .then(function (data) {
         busy = null;
         if (data.needConfirm) {
@@ -424,7 +592,7 @@
           token = data.token;
           state = confirmed = data.state;
           keep('token', token);
-          keep('state', state);
+          keep('state2', state);
           joinDraft = null;
           if (/^#\/join/.test(location.hash)) go('#/');
         }
@@ -445,37 +613,73 @@
 
   function saveDraft(form) {
     var data = values(form);
-    if (form.dataset.form === 'thought') {
-      data.shared = !!data.shared;
-      var mine = byId(state.topics, form.dataset.id).mine;
-      var same = mine ? mine.text === data.text && mine.shared === data.shared : !data.text.trim();
-      keep('draft:thought:' + form.dataset.id, same ? null : data);
-      form.querySelector('[data-unsaved]').hidden = same;
+    if (form.dataset.form === 'answer') {
+      data.shared = !data.private;
+      delete data.private;
       form.querySelector('[data-private]').hidden = data.shared;
-    } else if (form.dataset.draft) {
+    } else {
       // 새로 만드는 것의 id를 미리 정해 두면, 연결이 끊겨 다시 보내도 두 번 저장되지 않습니다.
-      data.id = form.dataset.id || (load(form.dataset.draft) || {}).id || newId();
-      keep(form.dataset.draft, data);
+      var before = load(form.dataset.draft) || {};
+      data.id = form.dataset.id || before.id || newId();
+      // 대화창에서 쓰다가 구절 화면으로 가도 나머지 칸이 사라지지 않게 합칩니다.
+      if (form.dataset.form === 'say') data = Object.assign(before, data);
     }
+    keep(form.dataset.draft, data);
     return data;
+  }
+
+  /** 키보드를 그대로 둔 채 입력칸만 비웁니다. */
+  function clearComposer(form) {
+    keep(form.dataset.draft, null);
+    var area = form.querySelector('textarea');
+    area.value = '';
+    grow(area);
   }
 
   var FORMS = {
     join: function (form) {
       joinDraft = values(form);
+      keep('avatar', joinDraft.avatar);
       join(false);
     },
-    thought: function (form) {
-      var data = values(form);
-      var id = form.dataset.id;
-      if (!data.text.trim()) return toast('내 생각을 먼저 적어 주세요.');
-      data.shared = !!data.shared;
-      keep('draft:thought:' + id, data);
-      var first = !byId(state.topics, id).mine;
-      commit('thought', 'saveThought', { topicId: id, text: data.text, shared: data.shared }, function () {
-        keep('draft:thought:' + id, null);
-        if (first) justOpened = id;
-        toast(data.shared ? '저장했습니다. 모임에 공유됩니다.' : '저장했습니다. 앱에서는 나만 봅니다.');
+    say: function (form) {
+      var data = saveDraft(form);
+      if (!data.question.trim()) return toast('얘기하고 싶은 주제를 적어 주세요.');
+      clearComposer(form);
+      post(Object.assign(data, { bookId: form.dataset.book, createdAt: new Date().toISOString() }));
+    },
+    answer: function (form) {
+      var data = saveDraft(form);
+      if (!data.text.trim()) return toast('내 생각을 적어 주세요.');
+      if (editing) {
+        var id = editing;
+        return commit('answer', 'saveAnswer', { id: id, topicId: form.dataset.id, text: data.text, shared: data.shared }, function () {
+          keep('draft:edit:' + id, null);
+          editing = picked = null;
+          toast('답변을 고쳤습니다.');
+        });
+      }
+      clearComposer(form);
+      keep(form.dataset.draft, data.shared ? null : { shared: false, text: '' });
+      post({ id: newId(), topicId: form.dataset.id, text: data.text.trim(), shared: data.shared, createdAt: new Date().toISOString() });
+    },
+    search: function (form) {
+      var query = values(form).query.trim();
+      if (!query) return;
+      search = { query: query, busy: true };
+      if (document.activeElement) document.activeElement.blur();
+      render();
+      send({ action: 'searchBook', token: token, query: query }).then(function (items) {
+        search = items.length ? { query: query, items: items } : { query: query, error: '찾은 책이 없습니다. 다른 말로 찾거나 아래에 직접 입력하세요.' };
+      }, function (err) {
+        search = { query: query, error: err.message };
+      }).then(function () { render(); });
+    },
+    face: function (form) {
+      var avatar = values(form).avatar;
+      commit('face', 'saveAvatar', { avatar: avatar }, function () {
+        keep('avatar', avatar);
+        toast('캐릭터를 바꿨습니다.');
       });
     },
     topic: function (form) {
@@ -483,13 +687,14 @@
       var key = form.dataset.draft;
       commit('topic', 'saveTopic', Object.assign({ bookId: form.dataset.book }, data), function (here) {
         keep(key, null);
-        if (here) go('#/topic/' + data.id);
+        if (here) go(form.dataset.id ? '#/topic/' + data.id : readingBooks()[0] && readingBooks()[0].id === form.dataset.book ? '#/' : '#/book/' + form.dataset.book);
         toast(form.dataset.id ? '주제를 고쳤습니다.' : '주제를 건의했습니다.');
       });
     },
     book: function (form) {
       var data = saveDraft(form);
       var key = form.dataset.draft;
+      search = {};
       commit('book', 'saveBook', Object.assign({}, data, { reading: !!data.reading }), function (here) {
         keep(key, null);
         if (here) go('#/book/' + data.id);
@@ -520,10 +725,40 @@
       });
       sync('vote', { topicId: id, on: on }).catch(function (err) { toast(err.message); render(true); });
     },
-    deleteThought: function (id) {
-      commit('delete', 'deleteThought', { topicId: id }, function () {
-        keep('draft:thought:' + id, null);
-        toast('내 생각을 지웠습니다.');
+    sort: function () {
+      sortBy = sortBy === 'votes' ? 'time' : 'votes';
+      keep('sort', sortBy);
+      lastPath = null;
+      render();
+    },
+    pick: function (id) { picked = picked === id ? null : id; render(); },
+    edit: function (id) {
+      editing = id;
+      picked = null;
+      render();
+      var area = app.querySelector('.composer textarea');
+      area.focus();
+      area.setSelectionRange(area.value.length, area.value.length);
+    },
+    cancelEdit: function () { keep('draft:edit:' + editing, null); editing = null; render(); },
+    resend: function (id) { post(byId(outbox, id)); },
+    unsend: function (id) {
+      saveOutbox(outbox.filter(function (x) { return x.id !== id; }));
+      render();
+    },
+    choose: function (i) {
+      var form = app.querySelector('[data-form=book]');
+      var book = search.items[i];
+      ['title', 'author', 'publisher', 'about', 'cover', 'link'].forEach(function (name) { form.elements[name].value = book[name]; });
+      saveDraft(form);
+      search = {};
+      render();
+      app.querySelector('[data-form=book]').scrollIntoView({ block: 'start' });
+    },
+    deleteAnswer: function (id) {
+      commit('delete', 'deleteAnswer', { id: id }, function () {
+        picked = editing = null;
+        toast('답변을 지웠습니다.');
       });
     },
     deleteTopic: function (id) {
@@ -543,11 +778,11 @@
     },
     copyMine: function () {
       var text = state.books.map(function (b) {
-        var topics = topicsOf(b.id).filter(function (t) { return t.mine; });
+        var topics = topicsOf(b.id).filter(function (t) { return mineIn(t).length; });
         if (!topics.length) return '';
         return '# ' + b.title + (b.author ? ' (' + b.author + ')' : '') + '\n\n' + topics.map(function (t) {
           var quote = t.quote ? '> ' + t.quote.replace(/\n/g, '\n> ') + (t.place ? '\n> (' + t.place + ')' : '') + '\n\n' : '';
-          return '## ' + t.question.replace(/\n/g, ' ') + '\n\n' + quote + t.mine.text;
+          return '## ' + t.question.replace(/\n/g, ' ') + '\n\n' + quote + mineIn(t).map(function (a) { return a.text; }).join('\n\n');
         }).join('\n\n');
       }).filter(Boolean).join('\n\n');
       if (!navigator.clipboard) return toast('이 브라우저에서는 복사할 수 없습니다.');
@@ -571,21 +806,55 @@
     }
     ACTIONS[button.dataset.do](button.dataset.id);
   });
+  // 보내기를 눌러도 키보드가 닫히지 않게 합니다.
+  document.addEventListener('mousedown', function (event) {
+    if (event.target.closest('.send')) event.preventDefault();
+  });
   document.addEventListener('submit', function (event) {
     event.preventDefault();
     FORMS[event.target.dataset.form](event.target);
   });
   document.addEventListener('input', function (event) {
     if (event.target.tagName === 'TEXTAREA') grow(event.target);
-    if (event.target.form && event.target.form.dataset.form !== 'join') saveDraft(event.target.form);
+    var form = event.target.form;
+    if (form && form.dataset.draft) saveDraft(form);
+    if (form && form.dataset.form === 'join') {
+      joinDraft = values(form);
+      keep('avatar', joinDraft.avatar);
+      useIcon(joinDraft.avatar);
+    }
   });
   window.addEventListener('hashchange', function () {
+    editing = picked = null;
+    search = {};
     render();
     window.scrollTo(0, 0);
   });
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden) refresh();
   });
+
+  // 대화 화면을 보고 있으면 20초마다 새 글을 가져옵니다.
+  setInterval(function () {
+    if (!document.hidden && !busy && document.body.classList.contains('chatting')) refresh();
+  }, 20000);
+
+  // 키보드가 올라오면 남은 높이에 대화 화면을 맞춥니다.
+  function fit() {
+    var v = window.visualViewport;
+    if (!v) return;
+    var log = app.querySelector('.log');
+    var atEnd = log && log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    document.documentElement.style.setProperty('--vh', v.height + 'px');
+    document.documentElement.style.setProperty('--vt', v.offsetTop + 'px');
+    document.body.classList.toggle('typing', v.height < window.innerHeight * 0.8);
+    if (atEnd) log.scrollTop = log.scrollHeight;
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', fit);
+    window.visualViewport.addEventListener('scroll', fit);
+    fit();
+  }
 
   // ---------- 시작 ----------
 

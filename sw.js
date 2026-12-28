@@ -1,6 +1,6 @@
 // 인터넷이 되면 늘 새 파일을 받고, 안 되면 마지막으로 받은 파일로 엽니다.
 const CACHE = 'reading-club';
-const FILES = ['./', 'config.js', 'app.js', 'style.css', 'manifest.webmanifest', 'icons/icon-192.png'];
+const FILES = ['./', 'config.js', 'characters.js', 'app.js', 'style.css', 'manifest.webmanifest', 'icons/icon-192.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(FILES)).then(() => self.skipWaiting()));

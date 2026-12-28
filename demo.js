@@ -4,7 +4,7 @@
  */
 (function (root) {
   'use strict';
-  var KEY = 'rc:demo-sheets';
+  var KEY = 'rc:demo-sheets2';
   var store = root.localStorage;
   var sheets = JSON.parse((store && store.getItem(KEY)) || '{}');
   var props = { SECRET: 'demo' };
@@ -99,6 +99,22 @@
     computeHmacSha256Signature: function (text, key) { return hash(key + text); },
     base64EncodeWebSafe: function (bytes) { return bytes.map(function (b) { return b.toString(36); }).join(''); }
   };
+  // 체험용 책 찾기. 진짜 서버는 예스24 Open API를 씁니다.
+  var library = [
+    { title: '메밀꽃 필 무렵', author: '이효석 저', publisher: '체험 출판사', publishDate: '1936-10-01', contentDetail: { bookIntroduction: '달빛 아래 메밀밭 길을 걷는<br/>장돌뱅이들의 하룻밤 이야기.' } },
+    { title: '날개', author: '이상 저', publisher: '체험 출판사', publishDate: '1936-09-01', contentDetail: { bookIntroduction: '방 안에 갇힌 듯 살던 한 사람이 거리로 나와 날고 싶어지기까지.' } },
+    { title: '동백꽃', author: '김유정 저', publisher: '체험 출판사', publishDate: '1936-05-01', contentDetail: null }
+  ];
+  root.UrlFetchApp = {
+    fetch: function (url) {
+      var query = decodeURIComponent(url.split('query=')[1]);
+      var found = library.filter(function (b) { return (b.title + b.author).indexOf(query) >= 0; });
+      return {
+        getResponseCode: function () { return 200; },
+        getContentText: function () { return JSON.stringify({ success: true, data: { items: found.length ? found : library } }); }
+      };
+    }
+  };
   root.ContentService = {
     MimeType: { JSON: 'json' },
     createTextOutput: function (text) {
@@ -113,15 +129,15 @@
     seed: function () {
       if (sheets['설정']) return;
       root.setup();
-      new Sheet('설정').getRange(1, 1, 1, 2).setValues([['초대 코드', 'DEMO']]);
+      new Sheet('설정').getRange(1, 1, 2, 2).setValues([['초대 코드', 'DEMO'], ['예스24 API 키 (책 찾기)', 'demo']]);
       var call = root.Demo.call;
-      function join(name) {
-        return call({ action: 'join', code: 'DEMO', name: name, pin: '0000', confirmNew: true }).data.token;
+      function join(name, avatar) {
+        return call({ action: 'join', code: 'DEMO', name: name, pin: '0000', avatar: avatar, confirmNew: true }).data.token;
       }
-      var a = join('지훈'), b = join('소영'), c = join('민재');
+      var a = join('지훈', 'cat'), b = join('소영', 'sprout'), c = join('민재', 'ghost');
       var soon = new Date(Date.now() + 12 * 864e5);
       var day = soon.getFullYear() + '-' + ('0' + (soon.getMonth() + 1)).slice(-2) + '-' + ('0' + soon.getDate()).slice(-2);
-      call({ action: 'saveBook', token: a, id: 'b1', title: '어린 왕자', author: '앙투안 드 생텍쥐페리', date: day, reading: true });
+      call({ action: 'saveBook', token: a, id: 'b1', title: '어린 왕자', author: '앙투안 드 생텍쥐페리', date: day, reading: true, about: '사막에 불시착한 조종사가 작은 별에서 온 왕자를 만나 나누는 이야기. 왕자가 떠나온 장미와 길에서 만난 여우를 통해 관계 맺는 일을 묻는다.' });
       call({ action: 'saveBook', token: b, id: 'b2', title: '운수 좋은 날', author: '현진건', date: '2026-11-21', reading: false });
       call({ action: 'saveTopic', token: a, id: 't1', bookId: 'b1',
         question: '길들인 것에는 끝까지 책임이 있을까요?',
@@ -138,13 +154,13 @@
       [[a, 't1'], [b, 't1'], [c, 't1'], [a, 't2'], [b, 't4']].forEach(function (v) {
         call({ action: 'vote', token: v[0], topicId: v[1], on: true });
       });
-      call({ action: 'saveThought', token: a, topicId: 't1', shared: true,
+      call({ action: 'saveAnswer', id: 'a1', token: a, topicId: 't1', shared: true,
         text: '책임이 있다고 생각합니다. 다만 끝까지 곁에 있는 것과는 다릅니다. 떠나더라도 상대가 나를 만나기 전보다 나빠지지 않게 마음 쓰는 일이 책임에 가깝습니다.' });
-      call({ action: 'saveThought', token: b, topicId: 't1', shared: true,
+      call({ action: 'saveAnswer', id: 'a2', token: b, topicId: 't1', shared: true,
         text: '영원히라는 말이 걸립니다. 여우도 어린 왕자를 붙잡지 않았으니까요. 붙잡지 않는 것까지가 길들임이 아닐까요?' });
-      call({ action: 'saveThought', token: c, topicId: 't2', shared: true,
+      call({ action: 'saveAnswer', id: 'a3', token: c, topicId: 't2', shared: true,
         text: '외할머니요. 성적을 묻지 않고 요즘 뭐가 재미있냐고 물으셨어요.' });
-      call({ action: 'saveThought', token: a, topicId: 't4', shared: true,
+      call({ action: 'saveAnswer', id: 'a4', token: a, topicId: 't4', shared: true,
         text: '아침에 나가지 말라는 말을 들었을 때부터요. 돈을 벌수록 집에 가기 싫어하는 걸 보면요.' });
     }
   };

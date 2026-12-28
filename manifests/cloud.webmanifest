@@ -1,0 +1,28 @@
+{
+  "name": "독서토론",
+  "short_name": "독서토론",
+  "lang": "ko",
+  "start_url": "../",
+  "scope": "../",
+  "display": "standalone",
+  "background_color": "#a9d8f7",
+  "theme_color": "#27408B",
+  "icons": [
+    {
+      "src": "../icons/c/cloud-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "../icons/c/cloud-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "../icons/c/cloud-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
